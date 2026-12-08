@@ -88,3 +88,26 @@ server/
   routes/           auth, charges, wallet, webhooks
 public/             SPA (index.html, app.js, styles.css)
 ```
+
+## Publicação real (Supabase + GitHub Pages)
+
+O Getra pode rodar 100% em infraestrutura real:
+
+- **Backend:** Supabase — Postgres (`supabase/migrations/0001_init.sql`), Auth e Edge Functions (`supabase/functions/`)
+- **Frontend:** site estático em `site/` publicado no GitHub Pages
+
+### Passos
+
+1. Crie um projeto gratuito em [supabase.com](https://supabase.com) e execute a migração `supabase/migrations/0001_init.sql` (SQL Editor).
+2. Faça o deploy das funções: `supabase functions deploy create-charge` e `supabase functions deploy webhook-gateway` (requer `SUPABASE_ACCESS_TOKEN`).
+3. Configure os secrets das funções (Dashboard → Edge Functions → Secrets): `PIX_KEY` (sua chave PIX real de recebimento), `PIX_MERCHANT_NAME`, `PIX_MERCHANT_CITY`, `GATEWAY_WEBHOOK_SECRET`.
+4. Preencha `site/config.js` com `SUPABASE_URL` e `SUPABASE_ANON_KEY` (Settings → API).
+5. Publie a pasta `site/` no GitHub Pages (Settings → Pages).
+
+### Integração de cartão (gateway real)
+
+Para cobranças de cartão reais, defina nas funções os secrets `GATEWAY_PROVIDER`, `GATEWAY_API_KEY` (ex.: Mercado Pago, Stripe, Asaas) e implemente a chamada na `create-charge`/`pay-charge` — os webhooks de confirmação chegam em `/functions/v1/webhook-gateway` com o header `x-getra-signature` (HMAC-SHA256).
+
+### Node.js standalone (opcional)
+
+A versão com servidor próprio permanece disponível: `npm install && npm start`.
