@@ -53,10 +53,15 @@ GET  /api/explorer                   visão resumida para a UI
 
 ```
 server/
-  index.js          nó da chain: API REST, persistência e static
-  chain.js          blocos, PoW, halving, supply, validação, saldos
-  wallet.js         chaves ECDSA, endereços, assinatura/verificação
-public/             carteira web (index.html, app.js, styles.css)
+  index.js                        nó da chain (standalone): API REST, persistência e static
+  chain.js                        blocos, PoW, halving, supply, validação, saldos
+  wallet.js                       chaves ECDSA, endereços, assinatura/verificação
+public/                           carteira web do nó standalone
+supabase/
+  migrations/0003_getra_chain.sql blocos e mempool no Postgres (RLS)
+  functions/chain-node/           nó da chain em Edge Function (Deno) + logic.ts compartilhado
+site/                             carteira estática para GitHub Pages (usa config.js)
+.github/workflows/                deploy Supabase + GitHub Pages
 ```
 
 ## Legado (versão BRL de pagamentos)
@@ -64,13 +69,37 @@ public/             carteira web (index.html, app.js, styles.css)
 As primeiras iterações do projeto ficam preservadas no repositório, sem uso pelo nó atual:
 
 - `server/db.js`, `server/auth.js`, `server/pix.js`, `server/gateway.js`, `server/routes/` — sistema BRL (PIX/cartão/boleto) com SQLite
-- `supabase/`, `site/` — variante Supabase + GitHub Pages
+- `supabase/migrations/0001_init.sql`, `0002_getra_coin.sql` e `supabase/functions/create-charge`, `webhook-gateway` — variante BRL no Supabase
 - `mistral.json`, `deploy/` — configuração de deploy em container
 
-## Publicação
+## Publicação com GitHub + Supabase
 
-O nó da blockchain é um processo de servidor: o GitHub Pages (estático) sozinho não consegue executá-lo. Opções reais de publicação:
+A carteira roda no GitHub Pages e o **nó da blockchain roda em Supabase**: uma Edge Function (Deno) executa a mesma lógica de consenso (`supabase/functions/chain-node/logic.ts`, 100% WebCrypto) e o Postgres armazena os blocos (`chain_blocks`) e o mempool (`chain_mempool`) — migração `supabase/migrations/0003_getra_chain.sql`, com RLS bloqueando acesso direto dos clientes.
 
-1. **VPS próprio** (barato e sem terceiros no protocolo): `npm install && npm start` atrás de um proxy com HTTPS.
-2. **Container**: `deploy/docker/Dockerfile.getra` (imagem Node 22, `node server/index.js`).
-3. **Plataformas com runtime Node** (Render, Railway, Fly.io): apontar o start command para `node server/index.js`.
+O PoW continua real: a Edge Function fornece o gabarito do bloco e **o navegador resolve a prova de trabalho e envia o bloco pronto** (`mine-template` → `mine-submit`), com validação completa no servidor (hash, PoW, dificuldade, assinaturas, recompensa e teto de supply). A lógica Supabase é verificada como bit-a-bit compatível com o nó Node standalone (mesmos hashes e assinaturas).
+
+### Configuração (uma vez)
+
+1. Crie um projeto em [supabase.com](https://supabase.com).
+2. No repositório GitHub, configure os secrets (**Settings → Secrets and variables → Actions**):
+   - `SUPABASE_ACCESS_TOKEN` — Account → Access Tokens
+   - `SUPABASE_PROJECT_ID` — Settings → General → Reference ID
+3. No GitHub, ative **Settings → Pages → Source: GitHub Actions**.
+
+### Deploy
+
+O deploy é automático: os workflows em `.github/workflows/` aplicam as migrações, publicam a função `chain-node` (`--no-verify-jwt`, API pública) e publicam a pasta `site/` no Pages a cada push em `main` (ou manualmente em **Actions → Run workflow**).
+
+Manualmente, se preferir:
+
+```bash
+supabase link --project-ref SEU_PROJECT_ID
+supabase db push
+supabase functions deploy chain-node --no-verify-jwt
+```
+
+Depois, preencha `site/config.js` com `SUPABASE_URL` (Settings → API) e faça um commit — a carteira publica no `https://SEU_USUARIO.github.io/desenge/`.
+
+### Alternativa: nó próprio (VPS)
+
+O nó standalone continua disponível e é a opção com menor dependência externa: `npm install && npm start` (porta 3000, API idêntica em `/api/*`). A imagem Docker está em `deploy/docker/Dockerfile.getra`.

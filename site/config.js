@@ -1,4 +1,6 @@
+// Preencha com os dados do seu projeto Supabase (Dashboard → Settings → API).
+// A Edge Function chain-node precisa estar deployada com --no-verify-jwt (API pública).
 window.GETRA_CONFIG = {
   SUPABASE_URL: '',
-  SUPABASE_ANON_KEY: '',
+  CHAIN_FUNCTION: 'chain-node',
 };

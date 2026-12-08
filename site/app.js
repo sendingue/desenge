@@ -1,29 +1,20 @@
-const { SUPABASE_URL, SUPABASE_ANON_KEY } = window.GETRA_CONFIG || {};
-
-if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-  document.getElementById('app').innerHTML = `
-    <div class="auth-wrap"><div class="auth-card">
-      <div class="brand"><div class="brand-logo">G</div>Getra</div>
-      <h1>Configuração pendente</h1>
-      <p class="sub">Este site precisa estar conectado a um projeto Supabase.</p>
-      <p class="muted">Edite <code>config.js</code> preenchendo <code>SUPABASE_URL</code> e <code>SUPABASE_ANON_KEY</code> com os dados do projeto (Supabase → Settings → API).</p>
-    </div></div>`;
-  throw new Error('GETRA: config.js sem SUPABASE_URL/SUPABASE_ANON_KEY');
-}
-
-const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const $app = document.getElementById('app');
-let me = null;
-let currentView = 'dashboard';
-let newChargeMethod = 'pix';
+const WALLET_KEY = 'getra_wallet';
 
-function fmtMoney(cents) {
-  return (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const CFG = window.GETRA_CONFIG || {};
+if (!CFG.SUPABASE_URL) {
+  document.body.innerHTML = '<p style="color:#fff;font-family:sans-serif;padding:24px">' +
+    'Configure <code>site/config.js</code> com o SUPABASE_URL do seu projeto (Dashboard → Settings → API).</p>';
+  throw new Error('GETRA_CONFIG incompleto');
 }
+const NODE = `${CFG.SUPABASE_URL.replace(/\/$/, '')}/functions/v1/${CFG.CHAIN_FUNCTION || 'chain-node'}`;
 
-function fmtDate(iso) {
-  if (!iso) return '—';
-  return new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' });
+let wallet = null;
+let status = null;
+let view = 'carteira';
+
+function fmtGtc(cents) {
+  return (cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' GTC';
 }
 
 function esc(s) {
@@ -36,442 +27,350 @@ function toast(msg, type = '') {
   el.textContent = msg;
   el.className = `toast ${type}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 4000);
 }
 
-function errorMessage(err) {
-  const map = {
-    'Invalid login credentials': 'credenciais inválidas',
-    'User already registered': 'email já cadastrado',
-    'Password should be at least 6 characters': 'senha muito curta',
-  };
-  return map[err?.message] || err?.message || 'erro inesperado';
+async function api(action, body = null) {
+  const opts = { headers: { 'Content-Type': 'application/json' } };
+  if (body) {
+    opts.method = 'POST';
+    opts.body = JSON.stringify({ action, ...body });
+  }
+  const res = await fetch(`${NODE}?action=${encodeURIComponent(action)}`, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'erro na rede');
+  return data;
 }
 
-const STATUS_LABEL = { pending: 'Pendente', paid: 'Paga', failed: 'Recusada', canceled: 'Cancelada', refunded: 'Reembolsada' };
-const KIND_LABEL = { deposit: 'Depósito', charge_payment: 'Cobrança recebida', transfer_in: 'Transferência recebida', transfer_out: 'Transferência enviada', withdrawal: 'Saque', refund: 'Reembolso' };
-const METHOD_LABEL = { pix: 'PIX', card: 'Cartão', boleto: 'Boleto' };
-
-async function getAccount() {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
-  const { data: account, error } = await supabase
-    .from('accounts').select('id, balance_cents, user_id').eq('user_id', user.id).single();
-  if (error) throw new Error(errorMessage(error));
-  return { user, account };
+async function sha256Hex(str) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-function closeModal() {
-  document.querySelectorAll('.modal-backdrop').forEach(el => el.remove());
+function b64(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)));
 }
 
-function openModal(html) {
-  closeModal();
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `<div class="modal">${html}</div>`;
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) closeModal(); });
-  document.body.appendChild(backdrop);
+async function createWallet() {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const canonical = JSON.stringify({ crv: publicJwk.crv, kty: 'EC', x: publicJwk.x, y: publicJwk.y });
+  const address = 'GTC' + (await sha256Hex(canonical)).slice(0, 40);
+  return { address, publicJwk, privateJwk };
 }
 
-async function renderAuth(mode = 'login') {
-  const isRegister = mode === 'register';
-  $app.innerHTML = `
-    <div class="auth-wrap">
-      <div class="auth-card">
-        <div class="brand"><div class="brand-logo">G</div>Getra</div>
-        <h1>${isRegister ? 'Crie sua conta' : 'Bem-vindo de volta'}</h1>
-        <p class="sub">${isRegister ? 'Pagamentos e recebimentos em um só lugar.' : 'Acesse sua carteira Getra.'}</p>
-        <form id="auth-form">
-          ${isRegister ? '<label>Nome completo</label><input name="name" required placeholder="Maria Silva" />' : ''}
-          <label>E-mail</label><input name="email" type="email" required placeholder="voce@empresa.com" />
-          <label>Senha</label><input name="password" type="password" required minlength="8" placeholder="mínimo 8 caracteres" />
-          <button class="btn full" type="submit">${isRegister ? 'Criar conta' : 'Entrar'}</button>
-        </form>
-        <p class="mt" style="text-align:center">
-          ${isRegister
-            ? 'Já tem conta? <a class="link" id="switch">Entrar</a>'
-            : 'Não tem conta? <a class="link" id="switch">Criar conta</a>'}
-        </p>
-      </div>
-    </div>`;
+function saveWallet(w) {
+  localStorage.setItem(WALLET_KEY, JSON.stringify(w));
+  wallet = w;
+}
 
-  document.getElementById('switch').onclick = () => renderAuth(isRegister ? 'login' : 'register');
-  document.getElementById('auth-form').onsubmit = async (e) => {
-    e.preventDefault();
-    const body = Object.fromEntries(new FormData(e.target).entries());
-    const btn = e.target.querySelector('button');
-    btn.disabled = true;
-    try {
-      const { error } = isRegister
-        ? await supabase.auth.signUp({ email: body.email, password: body.password, options: { data: { name: body.name } } })
-        : await supabase.auth.signInWithPassword({ email: body.email, password: body.password });
-      if (error) throw error;
-      if (isRegister) {
-        toast('Conta criada! Verifique seu e-mail se solicitado.', 'success');
-        if (!supabase.auth.getSession()) { renderAuth('login'); return; }
-      }
-      await boot();
-    } catch (err) {
-      toast(errorMessage(err), 'error');
-      btn.disabled = false;
+async function importWallet() {
+  const raw = prompt('Cole a chave privada (JWK JSON):');
+  if (!raw) return;
+  try {
+    const privateJwk = JSON.parse(raw);
+    const privKey = await crypto.subtle.importKey(
+      'jwk', privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
+    const publicJwk = await crypto.subtle.exportKey('jwk', privKey);
+    const canonical = JSON.stringify({ crv: publicJwk.crv, kty: 'EC', x: publicJwk.x, y: publicJwk.y });
+    saveWallet({ address: 'GTC' + (await sha256Hex(canonical)).slice(0, 40), publicJwk, privateJwk });
+    toast('Carteira importada!', 'success');
+    boot();
+  } catch {
+    toast('Chave privada inválida', 'error');
+  }
+}
+
+async function signTransaction(tx) {
+  const key = await crypto.subtle.importKey(
+    'jwk', wallet.privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const preimage = JSON.stringify({
+    from: tx.from, to: tx.to, amount: tx.amount, timestamp: tx.timestamp, nonce: tx.nonce ?? 0,
+  });
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(preimage));
+  return b64(sig);
+}
+
+async function hashBlock(block) {
+  return sha256Hex(JSON.stringify({
+    index: block.index,
+    timestamp: block.timestamp,
+    transactions: block.transactions,
+    previousHash: block.previousHash,
+    nonce: block.nonce,
+  }));
+}
+
+async function mineBlock(block, onProgress) {
+  const target = '0'.repeat(block.difficulty);
+  block.nonce = 0;
+  let hash = await hashBlock(block);
+  while (!hash.startsWith(target)) {
+    block.nonce++;
+    hash = await hashBlock(block);
+    if (block.nonce % 500 === 0) {
+      onProgress?.(block.nonce);
+      await new Promise(r => setTimeout(r));
     }
-  };
+  }
+  block.hash = hash;
+  return block;
+}
+
+function navItems() {
+  return [
+    ['carteira', '◎', 'Carteira'],
+    ['enviar', '↗', 'Enviar GTC'],
+    ['minerar', '⛏', 'Minerar'],
+    ['explorador', '⬡', 'Explorador'],
+    ['extrato', '⇅', 'Extrato'],
+  ];
 }
 
 function renderShell() {
   $app.innerHTML = `
     <div class="layout">
       <aside class="sidebar">
-        <div class="brand"><div class="brand-logo">G</div>Getra</div>
-        <button class="nav-item" data-view="dashboard"><span class="icon">◎</span> Início</button>
-        <button class="nav-item" data-view="charges"><span class="icon">▤</span> Cobranças</button>
-        <button class="nav-item" data-view="transactions"><span class="icon">⇅</span> Extrato</button>
+        <div class="brand"><div class="brand-logo">G</div>Getra Coin</div>
+        ${navItems().map(([id, icon, label]) =>
+          `<button class="nav-item ${view === id ? 'active' : ''}" data-view="${id}"><span class="icon">${icon}</span> ${label}</button>`).join('')}
         <div class="spacer"></div>
         <div class="user-box">
-          <div class="name">${esc(me.user.user_metadata?.name || me.user.email)}</div>
-          <div class="email">${esc(me.user.email)}</div>
-          <button class="link" id="logout" style="background:none;border:none;padding:8px 0 0;cursor:pointer;font-family:inherit">Sair</button>
+          <div class="name">Carteira ativa</div>
+          <div class="email" style="font-family:ui-monospace,monospace">${esc(wallet.address)}</div>
+          <button class="link" id="forget" style="background:none;border:none;padding:8px 0 0;cursor:pointer;font-family:inherit">Remover carteira deste dispositivo</button>
         </div>
       </aside>
       <main class="main" id="view"></main>
     </div>`;
-
-  document.querySelectorAll('.nav-item').forEach(btn => {
-    btn.onclick = () => { currentView = btn.dataset.view; renderView(); };
-  });
-  document.getElementById('logout').onclick = async () => {
-    await supabase.auth.signOut();
-    renderAuth();
+  document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => { view = b.dataset.view; renderView(); });
+  document.getElementById('forget').onclick = () => {
+    if (!confirm('Remover a carteira deste dispositivo? Sem a chave privada, os GTC desta carteira ficam inacessíveis para sempre.')) return;
+    localStorage.removeItem(WALLET_KEY);
+    wallet = null;
+    boot();
   };
-}
-
-function setActiveNav() {
-  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === currentView));
 }
 
 async function renderView() {
-  setActiveNav();
-  const view = document.getElementById('view');
-  if (currentView === 'dashboard') await renderDashboard(view);
-  else if (currentView === 'charges') await renderCharges(view);
-  else if (currentView === 'transactions') await renderTransactions(view);
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  const viewEl = document.getElementById('view');
+  status = await api('status');
+
+  if (!status.initialized) return renderGenesis(viewEl);
+  if (view === 'carteira') return renderWallet(viewEl);
+  if (view === 'enviar') return renderSend(viewEl);
+  if (view === 'minerar') return renderMine(viewEl);
+  if (view === 'explorador') return renderExplorer(viewEl);
+  if (view === 'extrato') return renderTxs(viewEl);
 }
 
-async function renderDashboard(view) {
-  view.innerHTML = '<p class="muted">Carregando…</p>';
-  const { data: summary, error } = await supabase.rpc('wallet_summary');
-  if (error) { view.innerHTML = `<div class="card"><p class="muted">${esc(errorMessage(error))}</p></div>`; return; }
+function renderGenesis(viewEl) {
+  viewEl.innerHTML = `
+    <div class="topbar"><h2>Inicializar a rede Getra</h2></div>
+    <div class="card">
+      <p class="muted">A blockchain ainda não existe. O bloco gênese será criado vinculado à sua carteira
+      (${esc(wallet.address)}) como endereço fundador. Toda a emissão de GTC passa a ocorrer exclusivamente por mineração,
+      com recompensa inicial de 50 GTC por bloco e oferta máxima de 21 milhões.</p>
+      <button class="btn mt" id="genesis">Criar bloco gênese</button>
+    </div>`;
+  document.getElementById('genesis').onclick = async () => {
+    try {
+      const res = await api('genesis', { publicJwk: wallet.publicJwk });
+      toast(`Bloco gênese criado! Fundador: ${res.founder.slice(0, 18)}…`, 'success');
+      renderView();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+}
 
-  const pending = (summary.charges_by_status || []).find(s => s.status === 'pending');
-  const paid = (summary.charges_by_status || []).find(s => s.status === 'paid');
-
-  view.innerHTML = `
-    <div class="topbar">
-      <h2>Olá, ${esc((me.user.user_metadata?.name || 'cliente').split(' ')[0])} 👋</h2>
-      <button class="btn" id="new-charge">+ Nova cobrança</button>
-    </div>
+async function renderWallet(viewEl) {
+  const { balance } = await fetch(`${NODE}?action=balance&address=${encodeURIComponent(wallet.address)}`).then(r => r.json());
+  viewEl.innerHTML = `
+    <div class="topbar"><h2>Carteira</h2></div>
     <div class="balance-card">
-      <div class="label">Saldo disponível</div>
-      <div class="value">${fmtMoney(summary.balance_cents)}</div>
-      <div class="balance-actions">
-        <button class="btn small success" id="btn-deposit">Depositar</button>
-        <button class="btn small ghost" id="btn-withdraw">Sacar</button>
-        <button class="btn small ghost" id="btn-transfer">Transferir</button>
-      </div>
+      <div class="label">Saldo GTC</div>
+      <div class="value">${fmtGtc(balance)}</div>
+      <div class="muted" style="font-family:ui-monospace,monospace">${esc(wallet.address)}</div>
     </div>
     <div class="grid cols-3">
-      <div class="card stat"><div class="label">Recebido no mês</div><div class="value" style="color:var(--accent-2)">${fmtMoney(summary.month_credits_cents)}</div></div>
-      <div class="card stat"><div class="label">Cobranças pagas</div><div class="value">${paid ? paid.n : 0}</div></div>
-      <div class="card stat"><div class="label">Cobranças pendentes</div><div class="value" style="color:var(--warn)">${pending ? pending.n : 0}</div></div>
+      <div class="card stat"><div class="label">Altura da rede</div><div class="value">${status.height}</div></div>
+      <div class="card stat"><div class="label">GTC emitidos</div><div class="value">${fmtGtc(status.supply)}</div></div>
+      <div class="card stat"><div class="label">Dificuldade</div><div class="value">${status.difficulty}</div></div>
     </div>
     <div class="card mt">
-      <div class="row-between">
-        <h3 style="font-size:16px">Últimas movimentações</h3>
-        <a class="link" id="see-all">Ver extrato completo</a>
-      </div>
-      <div class="table-wrap mt-sm"><div id="recent"></div></div>
+      <div class="row-between"><h3 style="font-size:16px">Chave privada</h3>
+        <button class="btn small ghost" id="show-key">Revelar</button></div>
+      <p class="muted mt-sm">Guardada apenas neste navegador. Faça backup — sem ela, os GTC são irrecuperáveis.</p>
+      <div class="pix-code-box hidden" id="key-box">${esc(JSON.stringify(wallet.privateJwk))}</div>
     </div>`;
-
-  document.getElementById('new-charge').onclick = openNewChargeModal;
-  document.getElementById('btn-deposit').onclick = openDepositModal;
-  document.getElementById('btn-withdraw').onclick = openWithdrawModal;
-  document.getElementById('btn-transfer').onclick = openTransferModal;
-  document.getElementById('see-all').onclick = () => { currentView = 'transactions'; renderView(); };
-
-  const { data: recent } = await supabase
-    .from('transactions').select('*').eq('account_id', summary.account_id)
-    .order('created_at', { ascending: false }).limit(6);
-  document.getElementById('recent').innerHTML = recent?.length
-    ? txTable(recent)
-    : '<div class="empty">Nenhuma movimentação ainda. Crie uma cobrança ou faça um depósito.</div>';
+  document.getElementById('show-key').onclick = () =>
+    document.getElementById('key-box').classList.toggle('hidden');
 }
 
-function txTable(rows) {
-  return `<table>
-    <thead><tr><th>Data</th><th>Descrição</th><th>Tipo</th><th style="text-align:right">Valor</th></tr></thead>
-    <tbody>
-      ${rows.map(t => `
-        <tr>
-          <td class="muted">${fmtDate(t.created_at)}</td>
-          <td>${esc(t.description)}</td>
-          <td><span class="badge ${t.direction}">${KIND_LABEL[t.kind] || t.kind}</span></td>
-          <td class="amount ${t.direction === 'credit' ? 'pos' : 'neg'}" style="text-align:right">
-            ${t.direction === 'credit' ? '+' : '−'} ${fmtMoney(t.amount_cents)}
-          </td>
-        </tr>`).join('')}
-    </tbody>
-  </table>`;
-}
-
-async function renderCharges(view) {
-  view.innerHTML = `
-    <div class="topbar">
-      <h2>Cobranças</h2>
-      <button class="btn" id="new-charge">+ Nova cobrança</button>
-    </div>
-    <div class="card"><div class="table-wrap"><div id="charges-list"><p class="muted">Carregando…</p></div></div></div>`;
-  document.getElementById('new-charge').onclick = openNewChargeModal;
-
-  const { data: charges, error } = await supabase
-    .from('charges').select('*').order('created_at', { ascending: false }).limit(50);
-  if (error) { document.getElementById('charges-list').innerHTML = `<div class="empty">${esc(errorMessage(error))}</div>`; return; }
-  const list = document.getElementById('charges-list');
-  if (!charges.length) {
-    list.innerHTML = '<div class="empty">Nenhuma cobrança criada ainda.</div>';
-    return;
-  }
-  list.innerHTML = `<table>
-    <thead><tr><th>Referência</th><th>Descrição</th><th>Método</th><th>Valor</th><th>Status</th><th>Criada em</th><th></th></tr></thead>
-    <tbody>
-      ${charges.map(c => `
-        <tr>
-          <td class="muted" style="font-family:ui-monospace,monospace;font-size:12px">${esc(c.reference)}</td>
-          <td>${esc(c.description || '—')}</td>
-          <td class="method-tag">${METHOD_LABEL[c.method]}</td>
-          <td style="font-weight:600">${fmtMoney(c.amount_cents)}</td>
-          <td><span class="badge ${c.status}">${STATUS_LABEL[c.status]}</span></td>
-          <td class="muted">${fmtDate(c.created_at)}</td>
-          <td>
-            ${c.status === 'pending' ? `
-              ${c.pix_code || c.boleto_line
-                ? `<button class="btn small ghost" data-show="${c.id}">Ver código</button>`
-                : ''}
-              <button class="btn small danger" data-cancel="${c.id}">Cancelar</button>` : ''}
-          </td>
-        </tr>`).join('')}
-    </tbody>
-  </table>`;
-
-  list.querySelectorAll('[data-show]').forEach(b => b.onclick = () => {
-    const c = charges.find(x => x.id === b.dataset.show);
-    showCodeModal(c);
-  });
-  list.querySelectorAll('[data-cancel]').forEach(b => b.onclick = async () => {
-    if (!confirm('Cancelar esta cobrança?')) return;
-    const { error } = await supabase.from('charges')
-      .update({ status: 'canceled', updated_at: new Date().toISOString() })
-      .eq('id', b.dataset.cancel).eq('status', 'pending');
-    if (error) toast(errorMessage(error), 'error');
-    else { toast('Cobrança cancelada', 'success'); renderCharges(view); }
-  });
-}
-
-function parseAmount() {
-  const cents = Math.round(parseFloat(document.getElementById('amount').value) * 100);
-  return Number.isInteger(cents) && cents > 0 ? cents : null;
-}
-
-async function createCharge(body) {
-  const res = await fetch(`${window.GETRA_CONFIG.SUPABASE_URL}/functions/v1/create-charge`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${(await supabase.auth.getSession()).data.session.access_token}`,
-      apikey: window.GETRA_CONFIG.SUPABASE_ANON_KEY,
-    },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'erro ao criar cobrança');
-  return data.charge;
-}
-
-function openNewChargeModal() {
-  openModal(`
-    <h3>Nova cobrança</h3>
-    <p class="sub">Gere um PIX ou boleto real para o pagador.</p>
-    <form id="charge-form">
-      <label>Método</label>
-      <div class="method-picker">
-        ${['pix', 'boleto'].map(m => `
-          <button type="button" class="method-opt ${m === newChargeMethod ? 'active' : ''}" data-m="${m}">${METHOD_LABEL[m]}</button>`).join('')}
-      </div>
-      <label>Valor (R$)</label><input id="amount" type="number" min="0.01" step="0.01" required placeholder="0,00" />
-      <label>Descrição</label><input id="desc" placeholder="Mensalidade de outubro" maxlength="200" />
-      <label>Nome do pagador (opcional)</label><input id="payer-name" placeholder="João Souza" />
-      <label>E-mail do pagador (opcional)</label><input id="payer-email" type="email" placeholder="joao@email.com" />
-      <div class="modal-actions">
-        <button type="button" class="btn ghost" id="cancel-btn">Cancelar</button>
-        <button type="submit" class="btn">Criar cobrança</button>
-      </div>
-    </form>`);
-
-  document.querySelectorAll('.method-opt').forEach(b => b.onclick = () => {
-    newChargeMethod = b.dataset.m;
-    document.querySelectorAll('.method-opt').forEach(x => x.classList.toggle('active', x.dataset.m === newChargeMethod));
-  });
-  document.getElementById('cancel-btn').onclick = closeModal;
-
-  document.getElementById('charge-form').onsubmit = async (e) => {
+function renderSend(viewEl) {
+  viewEl.innerHTML = `
+    <div class="topbar"><h2>Enviar GTC</h2></div>
+    <div class="card">
+      <form id="send-form">
+        <label>Endereço de destino</label>
+        <input id="to" required placeholder="GTC…" style="font-family:ui-monospace,monospace" />
+        <label>Valor (GTC)</label>
+        <input id="amount" type="number" min="0.01" step="0.01" required placeholder="0,00" />
+        <button class="btn full mt" type="submit">Assinar e transmitir</button>
+      </form>
+      <p class="muted mt">A transação entra no mempool e é confirmada no próximo bloco minerado.</p>
+    </div>`;
+  document.getElementById('send-form').onsubmit = async (e) => {
     e.preventDefault();
-    const cents = parseAmount();
-    if (!cents) return toast('Informe um valor válido', 'error');
+    const to = document.getElementById('to').value.trim();
+    const amount = Math.round(parseFloat(document.getElementById('amount').value) * 100);
+    if (!to.startsWith('GTC') || to.length !== 43) return toast('Endereço inválido', 'error');
+    if (!Number.isInteger(amount) || amount <= 0) return toast('Valor inválido', 'error');
     try {
-      const charge = await createCharge({
-        method: newChargeMethod,
-        amount_cents: cents,
-        description: document.getElementById('desc').value,
-        payer_name: document.getElementById('payer-name').value || undefined,
-        payer_email: document.getElementById('payer-email').value || undefined,
+      const tx = {
+        type: 'transfer',
+        from: wallet.address,
+        to,
+        amount,
+        timestamp: Date.now(),
+        nonce: 0,
+        pubKeyJwk: wallet.publicJwk,
+      };
+      tx.signature = await signTransaction(tx);
+      const res = await api('tx', { tx });
+      toast(`Transação no mempool (${res.hash.slice(0, 12)}…). Minere um bloco para confirmar.`, 'success');
+      view = 'minerar';
+      renderView();
+    } catch (err) { toast(err.message, 'error'); }
+  };
+}
+
+function renderMine(viewEl) {
+  viewEl.innerHTML = `
+    <div class="topbar"><h2>Minerar</h2></div>
+    <div class="card">
+      <p class="muted">A prova de trabalho roda neste dispositivo: o nó fornece o gabarito do bloco
+      (altura, hash anterior, dificuldade e mempool), o navegador resolve o PoW e envia o bloco pronto.
+      A recompensa (${fmtGtc(Math.floor(50 * 100 / 2 ** Math.floor(status.height / 210000)))}) é creditada na sua carteira.</p>
+      <div class="grid cols-3 mt">
+        <div class="stat"><div class="label">Altura</div><div class="value">${status.height}</div></div>
+        <div class="stat"><div class="label">No mempool</div><div class="value">${status.mempool_size}</div></div>
+        <div class="stat"><div class="label">Dificuldade</div><div class="value">${status.difficulty}</div></div>
+      </div>
+      <button class="btn success mt" id="mine">Minerar agora</button>
+      <div id="mine-result"></div>
+    </div>`;
+  document.getElementById('mine').onclick = async (e) => {
+    e.target.disabled = true;
+    const resultEl = document.getElementById('mine-result');
+    resultEl.innerHTML = '<p class="muted mt" id="mine-progress">Buscando gabarito do bloco…</p>';
+    try {
+      const tpl = await api('mine-template', { minerAddress: wallet.address });
+      const block = {
+        index: tpl.height,
+        timestamp: Date.now(),
+        previousHash: tpl.previousHash,
+        difficulty: tpl.difficulty,
+        nonce: 0,
+        transactions: [],
+      };
+      if (tpl.reward > 0) {
+        block.transactions.push({
+          type: 'coinbase', from: 'COINBASE', to: wallet.address,
+          amount: tpl.reward, timestamp: Date.now(), height: tpl.height,
+        });
+      }
+      block.transactions.push(...tpl.transactions);
+      resultEl.innerHTML = '<p class="muted mt" id="mine-progress">Minerando… 0 hashes</p>';
+      await mineBlock(block, n => {
+        const el = document.getElementById('mine-progress');
+        if (el) el.textContent = `Minerando… ${n.toLocaleString('pt-BR')} hashes`;
       });
-      closeModal();
-      toast('Cobrança criada!', 'success');
-      showCodeModal(charge);
-      if (currentView === 'charges') renderView();
-    } catch (err) { toast(errorMessage(err), 'error'); }
+      const res = await api('mine-submit', { block, minerAddress: wallet.address });
+      resultEl.innerHTML = `
+        <div class="pix-code-box mt">Bloco #${res.block.index} • hash ${esc(res.block.hash.slice(0, 24))}… • nonce ${res.block.nonce} • recompensa ${fmtGtc(res.reward)}</div>`;
+      toast(`Bloco #${res.block.index} minerado! +${fmtGtc(res.reward)}`, 'success');
+    } catch (err) { toast(err.message, 'error'); resultEl.innerHTML = ''; }
+    e.target.disabled = false;
   };
 }
 
-function showCodeModal(c) {
-  const code = c.pix_code || c.boleto_line;
-  openModal(`
-    <h3>${c.method === 'pix' ? 'PIX Copia e Cola' : 'Linha digitável do boleto'}</h3>
-    <p class="sub">${fmtMoney(c.amount_cents)} — ref. ${esc(c.reference)}</p>
-    <div class="pix-code-box">${esc(code)}</div>
-    <div class="modal-actions">
-      <button class="btn ghost" id="close-code">Fechar</button>
-      <button class="btn" id="copy-code">Copiar código</button>
-    </div>`);
-  document.getElementById('close-code').onclick = closeModal;
-  document.getElementById('copy-code').onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
-      toast('Código copiado!', 'success');
-    } catch { toast('Não foi possível copiar', 'error'); }
-  };
+function txRow(tx) {
+  const dir = tx.from === wallet.address ? 'neg' : 'pos';
+  const label = tx.type === 'coinbase' ? 'Recompensa de mineração' : `De ${esc(tx.from.slice(0, 16))}… para ${esc(tx.to.slice(0, 16))}…`;
+  return `
+    <tr>
+      <td class="muted">${new Date(tx.timestamp).toLocaleString('pt-BR')}</td>
+      <td>${label}${tx.block === null ? ' <span class="badge pending">mempool</span>' : ` <span class="muted">bloco #${tx.block}</span>`}</td>
+      <td class="amount ${dir}">${tx.from === wallet.address ? '−' : '+'} ${fmtGtc(tx.amount)}</td>
+    </tr>`;
 }
 
-async function openDepositModal() {
-  openModal(`
-    <h3>Depositar</h3>
-    <p class="sub">Gera um PIX real para você pagar e creditar sua carteira.</p>
-    <form id="dep-form">
-      ${'<label>Valor (R$)</label><input id="amount" type="number" min="0.01" step="0.01" required placeholder="0,00" />'}
-      <div class="modal-actions">
-        <button type="button" class="btn ghost" id="cancel-btn">Cancelar</button>
-        <button type="submit" class="btn success">Gerar PIX de depósito</button>
+async function renderTxs(viewEl) {
+  viewEl.innerHTML = '<div class="topbar"><h2>Extrato</h2></div><div class="card"><div id="txs"><p class="muted">Carregando…</p></div></div>';
+  const { confirmed, pending } = await fetch(`${NODE}?action=txs&address=${encodeURIComponent(wallet.address)}`).then(r => r.json());
+  const all = [...pending, ...confirmed];
+  document.getElementById('txs').innerHTML = all.length
+    ? `<table><thead><tr><th>Data</th><th>Transação</th><th>Valor</th></tr></thead><tbody>${all.map(txRow).join('')}</tbody></table>`
+    : '<div class="empty">Nenhuma transação envolvendo esta carteira.</div>';
+}
+
+async function renderExplorer(viewEl) {
+  viewEl.innerHTML = '<div class="topbar"><h2>Explorador</h2></div><div id="expl"><p class="muted">Carregando…</p></div>';
+  const data = await api('explorer');
+  document.getElementById('expl').innerHTML = `
+    <div class="grid cols-3">
+      <div class="card stat"><div class="label">Altura</div><div class="value">${data.height}</div></div>
+      <div class="card stat"><div class="label">Mempool</div><div class="value">${data.mempool.length}</div></div>
+      <div class="card stat"><div class="label">Integridade</div><div class="value" style="color:${data.valid ? 'var(--accent-2)' : 'var(--danger)'}">${data.valid ? 'Válida ✓' : 'Inválida ✗'}</div></div>
+    </div>
+    ${data.blocks.map(b => `
+      <div class="card mt">
+        <div class="row-between">
+          <h3 style="font-size:15px">Bloco #${b.index}</h3>
+          <span class="muted">${new Date(b.timestamp).toLocaleString('pt-BR')} • ${b.transactions.length} tx • nonce ${b.nonce}</span>
+        </div>
+        <div class="pix-code-box mt">hash ${esc(b.hash)}<br>anterior ${esc(b.previousHash)}</div>
+        <div class="table-wrap mt-sm">
+          <table><tbody>
+            ${b.transactions.map(tx => `
+              <tr>
+                <td class="muted">${tx.type === 'coinbase' ? '⛏ coinbase' : esc(tx.from.slice(0, 20)) + '…'}</td>
+                <td style="font-family:ui-monospace,monospace;font-size:12px">${esc(tx.to.slice(0, 24))}…</td>
+                <td class="amount pos">${fmtGtc(tx.amount)}</td>
+              </tr>`).join('')}
+          </tbody></table>
+        </div>
+      </div>`).join('')}`;
+}
+
+function renderOnboarding() {
+  $app.innerHTML = `
+    <div class="auth-wrap">
+      <div class="auth-card">
+        <div class="brand"><div class="brand-logo">G</div>Getra Coin</div>
+        <h1>Criptomoeda própria, sem terceiros</h1>
+        <p class="sub">Blockchain própria com prova de trabalho. Sua chave privada nunca sai deste dispositivo.</p>
+        <button class="btn full" id="create">Criar carteira</button>
+        <button class="btn ghost full" id="import" style="margin-top:10px">Importar carteira</button>
       </div>
-    </form>`);
-  document.getElementById('cancel-btn').onclick = closeModal;
-
-  document.getElementById('dep-form').onsubmit = async (e) => {
-    e.preventDefault();
-    const cents = parseAmount();
-    if (!cents) return toast('Informe um valor válido', 'error');
-    try {
-      const charge = await createCharge({ method: 'pix', amount_cents: cents, description: 'Depósito de saldo' });
-      closeModal();
-      showCodeModal(charge);
-      toast('Pague o PIX gerado para creditar o saldo', 'success');
-    } catch (err) { toast(errorMessage(err), 'error'); }
+    </div>`;
+  document.getElementById('create').onclick = async () => {
+    const w = await createWallet();
+    saveWallet(w);
+    toast('Carteira criada! Faça backup da chave privada.', 'success');
+    boot();
   };
-}
-
-function openWithdrawModal() {
-  openModal(`
-    <h3>Sacar</h3>
-    <p class="sub">Transfira seu saldo para uma chave PIX.</p>
-    <form id="wd-form">
-      <label>Chave PIX de destino</label><input id="wd-key" required placeholder="email, CPF/CNPJ ou aleatória" />
-      <label>Valor (R$)</label><input id="amount" type="number" min="0.01" step="0.01" required placeholder="0,00" />
-      <div class="modal-actions">
-        <button type="button" class="btn ghost" id="cancel-btn">Cancelar</button>
-        <button type="submit" class="btn">Sacar</button>
-      </div>
-    </form>`);
-  document.getElementById('cancel-btn').onclick = closeModal;
-
-  document.getElementById('wd-form').onsubmit = async (e) => {
-    e.preventDefault();
-    const cents = parseAmount();
-    if (!cents) return toast('Informe um valor válido', 'error');
-    const { data, error } = await supabase.rpc('request_withdrawal', {
-      p_pix_key: document.getElementById('wd-key').value,
-      p_amount_cents: cents,
-    });
-    if (error) return toast(errorMessage(error), 'error');
-    closeModal();
-    toast('Saque registrado!', 'success');
-    renderView();
-  };
-}
-
-function openTransferModal() {
-  openModal(`
-    <h3>Transferir</h3>
-    <p class="sub">Envie saldo para outra conta Getra pelo e-mail.</p>
-    <form id="tr-form">
-      <label>E-mail da conta de destino</label><input id="tr-email" type="email" required placeholder="destino@email.com" />
-      <label>Valor (R$)</label><input id="amount" type="number" min="0.01" step="0.01" required placeholder="0,00" />
-      <label>Descrição (opcional)</label><input id="tr-desc" placeholder="Almoço" />
-      <div class="modal-actions">
-        <button type="button" class="btn ghost" id="cancel-btn">Cancelar</button>
-        <button type="submit" class="btn">Transferir</button>
-      </div>
-    </form>`);
-  document.getElementById('cancel-btn').onclick = closeModal;
-
-  document.getElementById('tr-form').onsubmit = async (e) => {
-    e.preventDefault();
-    const cents = parseAmount();
-    if (!cents) return toast('Informe um valor válido', 'error');
-    const { data, error } = await supabase.rpc('transfer_funds', {
-      p_to_email: document.getElementById('tr-email').value,
-      p_amount_cents: cents,
-      p_description: document.getElementById('tr-desc').value || null,
-    });
-    if (error) return toast(errorMessage(error), 'error');
-    closeModal();
-    toast('Transferência realizada!', 'success');
-    renderView();
-  };
-}
-
-async function renderTransactions(view) {
-  view.innerHTML = `
-    <div class="topbar"><h2>Extrato</h2></div>
-    <div class="card"><div class="table-wrap"><div id="tx-list"><p class="muted">Carregando…</p></div></div></div>`;
-  const { data: account } = await supabase
-    .from('accounts').select('id').eq('user_id', me.user.id).single();
-  const { data: txs, error } = await supabase
-    .from('transactions').select('*').eq('account_id', account.id)
-    .order('created_at', { ascending: false }).limit(50);
-  const list = document.getElementById('tx-list');
-  if (error) { list.innerHTML = `<div class="empty">${esc(errorMessage(error))}</div>`; return; }
-  list.innerHTML = txs?.length ? txTable(txs) : '<div class="empty">Nenhuma movimentação registrada.</div>';
+  document.getElementById('import').onclick = importWallet;
 }
 
 async function boot() {
-  const session = await getAccount();
-  if (!session) { renderAuth(); return; }
-  me = session;
+  const stored = localStorage.getItem(WALLET_KEY);
+  if (!stored) { wallet = null; renderOnboarding(); return; }
+  wallet = JSON.parse(stored);
   renderShell();
   await renderView();
 }
-
-supabase.auth.onAuthStateChange((event) => {
-  if (event === 'SIGNED_OUT') { renderAuth(); }
-});
 
 boot();
