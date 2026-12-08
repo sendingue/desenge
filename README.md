@@ -1,113 +1,76 @@
-# Getra 💜
+# Getra Coin (GTC) 💜
 
-Sistema de **pagamentos e recebimentos** — carteira digital com cobranças via **PIX, cartão e boleto**, transferências entre contas, saques e extrato completo.
+Criptomoeda completa e **autossuficiente**, sem qualquer conexão com terceiros: blockchain própria com prova de trabalho, carteiras de chaves públicas/privadas (ECDSA P-256), transações assinadas no navegador e supply limitado a **21 milhões de GTC** — seguindo o modelo das criptomoedas existentes.
 
-## Stack
+## Como funciona
 
-- **Backend:** Node.js 22+ (ESM), Express, SQLite (`node:sqlite`, sem dependências nativas)
-- **Frontend:** SPA vanilla (HTML/CSS/JS) servida pelo próprio servidor
-- **Segurança:** senhas com `scrypt`, tokens HMAC-SHA256, webhooks assinados
-
-## Funcionalidades
-
-| Módulo | Recursos |
+| Conceito | Implementação |
 |---|---|
-| Autenticação | Cadastro, login, token de 7 dias |
-| Carteira | Saldo, depósito, saque via PIX, transferência entre contas Getra |
-| Cobranças | PIX Copia e Cola (BR Code EMV com CRC16 válido), boleto (linha digitável), cartão com gateway |
-| Extrato | Histórico completo com saldo após cada movimentação |
-| Webhooks | `POST /api/webhooks/gateway` com assinatura HMAC, eventos de pagamento |
-| Dashboard | Recebido no mês, cobranças pagas/pendentes, últimas movimentações |
+| Blockchain | `server/chain.js` — blocos encadeados por SHA-256, validação completa da cadeia |
+| Consenso | Prova de trabalho (zeros hex à esquerda), dificuldade inicial 4, ajuste a cada 10 blocos (alvo: 1 bloco/30s) |
+| Recompensa | 50 GTC por bloco, **halving** a cada 210.000 blocos, teto de 21.000.000 GTC |
+| Carteiras | Par de chaves ECDSA P-256 gerada no navegador (WebCrypto); endereço = `GTC` + SHA-256 da chave pública (40 hex) |
+| Transações | `{ from, to, amount, timestamp, nonce }` assinadas com a chave privada; o nó verifica a assinatura antes de aceitar no mempool |
+| Unidades | 1 GTC = 100 unidades (valores inteiros em unidades menores) |
+| Mempool | FIFO, sem duplicatas (por hash da transação); incluído nos saldos ainda não minerados |
+| Persistência | `data/chain.json` (fora do git); a cadeia é revalidada ao iniciar |
+
+Nenhuma chave privada nunca sai do navegador — o servidor só recebe chaves **públicas** e assinaturas.
 
 ## Como rodar
 
 ```bash
 npm install
-cp .env.example .env   # ajuste TOKEN_SECRET e demais variáveis
-npm start              # http://localhost:3000
+npm start        # http://localhost:3000
 ```
 
-## API
+## Usando
+
+1. **Criar carteira** — o navegador gera sua chave ECDSA P-256 e o endereço GTC (exporte a chave privada no formato JWK e guarde-a: é a única forma de acessar os fundos).
+2. **Gênesis** — a rede nasce uma única vez: a primeira pessoa informa a chave pública e o bloco gênio é criado (coinbase inicial com valor 0).
+3. **Minerar** — qualquer carteira pode minerar: o nó monta um bloco com o mempool + coinbase (recompensa para o minerador) e resolve o PoW.
+4. **Enviar** — informe endereço de destino e valor; a transação é assinada no navegador e verificada pelo nó (saldo, nonce e assinatura).
+5. **Explorar** — blocos, transações e saldos em tempo real.
+
+## API do nó
 
 ```
-POST   /api/auth/register        { name, email, password }
-POST   /api/auth/login           { email, password }
-GET    /api/auth/me
-POST   /api/charges              { method: pix|card|boleto, amount_cents, description, payer_name?, payer_email? }
-GET    /api/charges              ?status=&method=&page=&per_page=
-GET    /api/charges/:id
-POST   /api/charges/:id/pay      { card_number, card_cvv, card_exp_month, card_exp_year, card_holder }
-POST   /api/charges/:id/cancel
-GET    /api/wallet/transactions  ?page=&per_page=
-GET    /api/wallet/summary
-POST   /api/wallet/deposits      { method, amount_cents, card_number? }
-POST   /api/wallet/withdrawals   { amount_cents, pix_key }
-POST   /api/wallet/transfers     { to_email, amount_cents, description? }
-POST   /api/webhooks/gateway     { event, reference } + header x-getra-signature
-GET    /api/health
-```
-
-Todos os valores são inteiros em **centavos** (`amount_cents`).
-
-## Gateway de pagamento
-
-O provedor padrão é `sandbox` (modo de teste):
-
-- Cartões válidos por Luhn são **aprovados** — exceto os terminados em `0000` (recusados) e CVV inválido.
-- PIX e boleto são confirmados via `POST /api/charges/:id/pay` ou webhook `payment.succeeded`.
-
-Para conectar um provedor real (ex.: Mercado Pago, Pagar.me, Stripe), defina no `.env`:
-
-```
-GATEWAY_PROVIDER=mercadopago
-GATEWAY_API_KEY=seu-token
-```
-
-e implemente a função `providerCharge` em `server/gateway.js` — toda a aplicação consome apenas essa interface.
-
-## Geração de webhooks de teste
-
-```bash
-REF=GETRA<referencia-da-cobranca>
-SECRET=getra-whsec-troque
-BODY="{\"event\":\"payment.succeeded\",\"reference\":\"$REF\"}"
-SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -r | cut -d' ' -f1)"
-curl -X POST http://localhost:3000/api/webhooks/gateway \
-  -H "Content-Type: application/json" -H "x-getra-signature: $SIG" -d "$BODY"
+GET  /api/health
+GET  /api/status                     altura, dificuldade, supply, validade da chain
+POST /api/genesis                    { publicJwk } — cria o bloco gênio (uma única vez)
+GET  /api/chain                      ?limit= (explorer, mais recentes primeiro)
+GET  /api/blocks/:height
+GET  /api/balances                   todos os saldos
+GET  /api/balance/:address
+GET  /api/mempool
+POST /api/tx                         { type, from, to, amount, timestamp, nonce, pubKeyJwk, signature }
+POST /api/mine                       { minerAddress }
+GET  /api/txs/:address               extrato da carteira
+GET  /api/explorer                   visão resumida para a UI
 ```
 
 ## Estrutura
 
 ```
 server/
-  index.js          servidor Express + static
-  db.js             schema SQLite e helper de transações
-  auth.js           scrypt, tokens HMAC, middleware
-  pix.js            BR Code EMV (PIX), linha digitável, referências
-  gateway.js        adaptador de provedor de pagamento
-  routes/           auth, charges, wallet, webhooks
-public/             SPA (index.html, app.js, styles.css)
+  index.js          nó da chain: API REST, persistência e static
+  chain.js          blocos, PoW, halving, supply, validação, saldos
+  wallet.js         chaves ECDSA, endereços, assinatura/verificação
+public/             carteira web (index.html, app.js, styles.css)
 ```
 
-## Publicação real (Supabase + GitHub Pages)
+## Legado (versão BRL de pagamentos)
 
-O Getra pode rodar 100% em infraestrutura real:
+As primeiras iterações do projeto ficam preservadas no repositório, sem uso pelo nó atual:
 
-- **Backend:** Supabase — Postgres (`supabase/migrations/0001_init.sql`), Auth e Edge Functions (`supabase/functions/`)
-- **Frontend:** site estático em `site/` publicado no GitHub Pages
+- `server/db.js`, `server/auth.js`, `server/pix.js`, `server/gateway.js`, `server/routes/` — sistema BRL (PIX/cartão/boleto) com SQLite
+- `supabase/`, `site/` — variante Supabase + GitHub Pages
+- `mistral.json`, `deploy/` — configuração de deploy em container
 
-### Passos
+## Publicação
 
-1. Crie um projeto gratuito em [supabase.com](https://supabase.com) e execute a migração `supabase/migrations/0001_init.sql` (SQL Editor).
-2. Faça o deploy das funções: `supabase functions deploy create-charge` e `supabase functions deploy webhook-gateway` (requer `SUPABASE_ACCESS_TOKEN`).
-3. Configure os secrets das funções (Dashboard → Edge Functions → Secrets): `PIX_KEY` (sua chave PIX real de recebimento), `PIX_MERCHANT_NAME`, `PIX_MERCHANT_CITY`, `GATEWAY_WEBHOOK_SECRET`.
-4. Preencha `site/config.js` com `SUPABASE_URL` e `SUPABASE_ANON_KEY` (Settings → API).
-5. Publie a pasta `site/` no GitHub Pages (Settings → Pages).
+O nó da blockchain é um processo de servidor: o GitHub Pages (estático) sozinho não consegue executá-lo. Opções reais de publicação:
 
-### Integração de cartão (gateway real)
-
-Para cobranças de cartão reais, defina nas funções os secrets `GATEWAY_PROVIDER`, `GATEWAY_API_KEY` (ex.: Mercado Pago, Stripe, Asaas) e implemente a chamada na `create-charge`/`pay-charge` — os webhooks de confirmação chegam em `/functions/v1/webhook-gateway` com o header `x-getra-signature` (HMAC-SHA256).
-
-### Node.js standalone (opcional)
-
-A versão com servidor próprio permanece disponível: `npm install && npm start`.
+1. **VPS próprio** (barato e sem terceiros no protocolo): `npm install && npm start` atrás de um proxy com HTTPS.
+2. **Container**: `deploy/docker/Dockerfile.getra` (imagem Node 22, `node server/index.js`).
+3. **Plataformas com runtime Node** (Render, Railway, Fly.io): apontar o start command para `node server/index.js`.
