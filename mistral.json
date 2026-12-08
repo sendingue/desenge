@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 2,
+  "kind": "app",
+  "name": "getra",
+  "modules": [
+    {
+      "type": "app",
+      "name": "web",
+      "path": ".",
+      "routes": [
+        { "path": "/" },
+        { "path": "/api" }
+      ],
+      "port": 3000,
+      "serve": "server",
+      "runtime": "node",
+      "build": {
+        "context": ".",
+        "dockerfile": "deploy/docker/Dockerfile.getra"
+      },
+      "deploy": {
+        "startCommand": "node server/index.js"
+      }
+    }
+  ]
+}
